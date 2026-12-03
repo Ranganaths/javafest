@@ -128,7 +128,7 @@ No material risks were identified in the period.""",
    * The questions are the same for every model, and so is the routing code
    * that turns the answers into a decision.
    */
-  def run(testCase: Case): ZIO[DecisionModel with Scope, Nothing, Outcome] =
+  def run(testCase: Case): ZIO[DecisionModel & Scope, Nothing, Outcome] =
     val started = java.lang.System.nanoTime()
 
     ask(
@@ -205,7 +205,7 @@ No material risks were identified in the period.""",
    * @param model the decision model to use
    * @return one outcome per document, in benchmark order
    */
-  def runAll: ZIO[DecisionModel with Scope, Nothing, List[Outcome]] =
+  def runAll: ZIO[DecisionModel & Scope, Nothing, List[Outcome]] =
     ZIO.foreach(cases)(run(_))
 
   /**
@@ -229,8 +229,8 @@ No material risks were identified in the period.""",
   def runWithRetries(
     testCase:  Case,
     attempts:  Int = 3,
-  ): ZIO[DecisionModel with Scope, Nothing, (Outcome, Int)] =
-    def attempt(n: Int): ZIO[DecisionModel with Scope, Nothing, (Outcome, Int)] =
+  ): ZIO[DecisionModel & Scope, Nothing, (Outcome, Int)] =
+    def attempt(n: Int): ZIO[DecisionModel & Scope, Nothing, (Outcome, Int)] =
       run(testCase).map(outcome => (outcome, n)).flatMap: (outcome, used) =>
         if outcome.error.isEmpty || used >= attempts then ZIO.succeed((outcome, used))
         else attempt(used + 1)

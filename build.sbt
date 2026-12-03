@@ -2,7 +2,7 @@ ThisBuild / scalaVersion := "3.9.0"
 
 lazy val root = (project in file("."))
   .settings(
-    name := "jev-customer-support",
+    name := "javafest",
     version := "0.1.0",
     libraryDependencies ++= Seq(
       // The published POM of zio-decisions declares `org.scala-lang:scala-reflect:3.9.0`

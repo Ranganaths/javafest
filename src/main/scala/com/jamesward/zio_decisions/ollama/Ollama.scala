@@ -186,7 +186,9 @@ object Ollama:
                 legend  = sc.criteria.levels.zipWithIndex.map((level, i) => i -> levelText(level)).toMap
               yield DynamicAnswer.Score(ScoreAnswer(score, legend, probs, conf))
 
-            case _ => malformed("unsupported question type")
+            // `Question` has exactly three subtypes, all matched above, so
+            // the only case left is null -- a question that was never built.
+            case null => malformed("unsupported question type")
 
     /**
      * Unwraps a question's answer from the shape a general-purpose model
@@ -617,7 +619,8 @@ ${schema.toJson}"""
             "required" -> Json.Arr(Json.Str("score"), Json.Str("probabilities"), Json.Str("confidence")),
           )
 
-        case _ => Json.Obj("type" -> Json.Str("object"))
+        // As above: every question subtype is matched, so only null is left.
+        case null => Json.Obj("type" -> Json.Str("object"))
 
     /** A number between 0 and 1. */
     private val numberField: Json =
