@@ -120,6 +120,8 @@ No material risks were identified in the period.""",
     reportedSum:      Double,
     /** The answer the model actually gave, for the record. */
     error:            Option[String],
+    /** The backend's own measurements. */
+    metrics:          Metrics,
   )
 
   /**
@@ -158,6 +160,11 @@ No material risks were identified in the period.""",
             probabilitiesSane = false,
             reportedSum = 0.0,
             error = Some(error.errorMessage),
+            metrics = Metrics(
+              clientLatencyMs = latencyMs,
+              inputTokens = 0,
+              outputTokens = 0,
+            ),
           )
 
         case Right(result) =>
@@ -197,6 +204,11 @@ No material risks were identified in the period.""",
             probabilitiesSane = sumsToOne,
             reportedSum = reportedSum,
             error = None,
+            metrics = Metrics(
+              clientLatencyMs = latencyMs,
+              inputTokens = result.usage.inputTokens,
+              outputTokens = result.usage.outputTokens,
+            ),
           )
 
   /**

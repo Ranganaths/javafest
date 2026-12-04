@@ -54,8 +54,39 @@ object Ollama:
   /** Ollama's default base URL. */
   val DefaultEndpoint: URL = URL.decode("http://127.0.0.1:11434").toOption.get
 
-  /** The path Ollama's OpenAI-compatible chat API lives at. */
-  val Path = "/v1/chat/completions"
+  /**
+   * The measurements of one exchange.
+   *
+   * @param serverLatencyMs the model's own total, excluding HTTP overhead
+   * @param loadMs          milliseconds loading the model into memory
+   * @param prefillMs       milliseconds reading the prompt
+   * @param decodeMs        milliseconds producing the answer
+   * @param decodeTokens    tokens produced by the decode
+   * @param inputTokens     tokens read
+   * @param outputTokens    tokens produced
+   * @param clientLatencyMs the wall-clock time the client saw
+   */
+  final case class Timings(
+    serverLatencyMs: Double,
+    loadMs:          Option[Double],
+    prefillMs:       Option[Double],
+    decodeMs:        Option[Double],
+    decodeTokens:    Option[Int],
+    inputTokens:     Int,
+    outputTokens:    Int,
+    clientLatencyMs: Long,
+  )
+
+  /**
+   * The path Ollama's native chat API lives at.
+   *
+   * The native `/api/chat` endpoint is used rather than the
+   * OpenAI-compatible `/v1/chat/completions` because it reports the
+   * timings the comparison measures: `load_duration`, `prompt_eval_duration`
+   * (the prefill) and `eval_duration` (the decode). The OpenAI-compatible
+   * endpoint returns only the token counts.
+   */
+  val Path = "/api/chat"
 
   /** An API key. Ollama ignores it, but the OpenAI-compatible API wants one. */
   opaque type ApiKey = String
@@ -76,6 +107,7 @@ object Ollama:
     val defaultModel: ModelId,
     client:   Client,
     endpoint: URL,
+    timings:  Ref[Option[Ollama.Timings]],
   ) extends DecisionModel:
 
     val provider: String = Provider
@@ -97,22 +129,25 @@ object Ollama:
           Message("system", SystemPrompt),
           Message("user", userPrompt(stateText(request.state), schema, request.questions)),
         ),
-        responseFormat = ResponseFormat("json_schema", JsonSchema("decisions", schema)),
-        stream = false,
+        format     = schema,
+        stream     = false,
         // Temperature 0 makes the comparison reproducible. A general-purpose
         // model at Ollama's default temperature answers differently on every
         // run, which makes a two-column comparison meaningless.
         options = Some(RequestOptions(temperature = 0.0, topP = 1.0, seed = 0)),
       )
 
+      val started = java.lang.System.nanoTime()
       for
         reply    <- ZIO.scoped(
           authed.post(Path)(Body.fromString(body.toJson)).flatMap(r => r.body.asString.map(r.status -> _))
         ).mapError(Decisions.Error.Transport.apply)
+        elapsed   = (java.lang.System.nanoTime() - started) / 1000000
         response <- parse(reply._1, reply._2)
         answers  <- ZIO.foreach(request.questions) { case (id, q) =>
           ZIO.fromEither(answer(id, q, response.answers.get(id.unwrap))).map(id -> _)
         }
+        _        <- timings.set(Some(response.timings(elapsed)))
       yield DecisionModel.Decision(
         answers.toMap,
         ModelId(response.modelName.getOrElse(model.unwrap)),
@@ -363,13 +398,21 @@ object Ollama:
         case Json.Str(s) => s
         case other        => other.toJson
 
-  /** The Ollama model as a decision model, at an explicit endpoint. */
+  /**
+   * The Ollama model as a decision model, at an explicit endpoint.
+   *
+   * @param apiKey   a token; Ollama ignores it
+   * @param model    the model name, e.g. `llama3.2:3b`
+   * @param endpoint Ollama's base URL
+   * @param timings  where the per-exchange timings are published
+   */
   def layer(
     apiKey:   ApiKey,
     model:    ModelId,
     endpoint: URL = DefaultEndpoint,
+    timings:  Ref[Option[Timings]],
   ): URLayer[Client, DecisionModel] =
-    ZLayer.fromFunction((client: Client) => new Model(apiKey, model, client, endpoint))
+    ZLayer.fromFunction((client: Client) => new Model(apiKey, model, client, endpoint, timings))
 
   // ---------- Wire format ----------
 
@@ -382,11 +425,24 @@ object Ollama:
   /** A JSON Schema the model's output is constrained to. */
   final case class JsonSchema(name: String, schema: Json) derives JsonEncoder
 
-  /** An OpenAI-compatible chat request. */
+  /**
+   * An Ollama chat request, in the native `/api/chat` shape.
+   *
+   * The native endpoint takes `format` (the response format) and
+   * `json_schema` at the top level, where the OpenAI-compatible endpoint
+   * nests them under `response_format`.
+   */
   final case class ChatRequest(
     model:           String,
     messages:        List[Message],
-    responseFormat:  ResponseFormat,
+    /**
+     * The response format: the JSON Schema itself.
+     *
+     * The native endpoint takes the schema inline. The OpenAI-compatible
+     * endpoint instead takes `"format": "json_schema"` plus a separate
+     * `json_schema` object.
+     */
+    format:          Json,
     stream:          Boolean,
     /** Sampling options; `None` leaves Ollama's defaults alone. */
     options:         Option[RequestOptions] = None,
@@ -404,14 +460,31 @@ object Ollama:
     model:           Option[String] = None,
     choices:         List[Choice] = Nil,
     usage:           Option[TokenUsage] = None,
+    /** The native endpoint's message, when it answered one. */
+    message:         Option[MessageBody] = None,
+    /** Nanoseconds spent loading the model into memory. */
+    @jsonField("load_duration") loadDuration: Option[Long] = None,
+    /** Nanoseconds spent reading the prompt -- the prefill. */
+    @jsonField("prompt_eval_duration") promptEvalDuration: Option[Long] = None,
+    /** Tokens read by the prefill. */
+    @jsonField("prompt_eval_count") promptEvalCount: Option[Int] = None,
+    /** Nanoseconds spent producing the answer -- the decode. */
+    @jsonField("eval_duration") evalDuration: Option[Long] = None,
+    /** Tokens produced by the decode. */
+    @jsonField("eval_count") evalCount: Option[Int] = None,
+    /** Nanoseconds for the whole request. */
+    @jsonField("total_duration") totalDuration: Option[Long] = None,
   ) derives JsonDecoder:
+
+    /** The message the model answered with. */
+    def answeredMessage: Option[MessageBody] = message.orElse(choices.headOption.map(_.message))
 
     /** The first choice's message content, parsed as JSON. */
     def answerJson: Option[Json] =
       for
-        choice  <- choices.headOption
-        content <- choice.message.content
-        parsed  <- content.fromJson[Json].toOption
+        msg    <- answeredMessage
+        content <- msg.content
+        parsed <- content.fromJson[Json].toOption
       yield parsed
 
     /**
@@ -422,8 +495,8 @@ object Ollama:
      * here so the decoder sees the same shape either way.
      */
     def answers: Map[String, Json] =
-      val root = choices.headOption
-        .flatMap(_.message.content)
+      val root = answeredMessage
+        .flatMap(_.content)
         .flatMap(content => parseContent(content))
 
       root.map { json =>
@@ -462,14 +535,50 @@ object Ollama:
     /** The model that answered. */
     def modelName: Option[String] = model
 
-    /** The prompt tokens used. */
-    def promptTokens: Int = usage.fold(0)(_.promptTokens)
+    /**
+     * The measurements of this exchange.
+     *
+     * Ollama reports nanoseconds; they are converted to milliseconds here.
+     *
+     * @param clientLatencyMs the wall-clock time the client saw
+     * @return the measurements
+     */
+    def timings(clientLatencyMs: Long): Ollama.Timings =
+      def ms(nanos: Option[Long]): Option[Double] = nanos.map(_.toDouble / 1000000.0)
 
-    /** The completion tokens used. */
-    def completionTokens: Int = usage.fold(0)(_.completionTokens)
+      Ollama.Timings(
+        serverLatencyMs = ms(totalDuration).getOrElse(clientLatencyMs.toDouble),
+        loadMs = ms(loadDuration),
+        prefillMs = ms(promptEvalDuration),
+        decodeMs = ms(evalDuration),
+        decodeTokens = evalCount.map(_.toInt),
+        inputTokens = promptTokens,
+        outputTokens = completionTokens,
+        clientLatencyMs = clientLatencyMs,
+      )
+
+    /**
+     * The prompt tokens read.
+     *
+     * The native `/api/chat` endpoint reports `prompt_eval_count` at the
+     * top level; the OpenAI-compatible endpoint reports it under `usage`.
+     */
+    def promptTokens: Int =
+      promptEvalCount
+        .orElse(usage.map(_.promptTokens))
+        .getOrElse(0)
+
+    /** The tokens produced by the decode. */
+    def completionTokens: Int =
+      evalCount
+        .orElse(usage.map(_.completionTokens))
+        .getOrElse(0)
 
   /** One choice in a chat response. */
   final case class Choice(message: MessageBody) derives JsonDecoder
+
+  /** Nanoseconds -> milliseconds, for the durations Ollama reports. */
+  def ms(nanos: Option[Long]): Option[Double] = nanos.map(_.toDouble / 1000000.0)
 
   /** A chat response message. */
   final case class MessageBody(role: String = "assistant", content: Option[String] = None) derives JsonDecoder

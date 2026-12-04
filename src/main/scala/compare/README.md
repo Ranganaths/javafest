@@ -107,27 +107,58 @@ A real run on an Intel i9 laptop, no GPU. Kev-0.8B on CPU, llama3.2:3b on
 CPU:
 
 ```
-document                           System One (Kev)           System Two (llama3.2)
---------------------------------------------------------------------------------------
+==============================================================================
+                           SYSTEM ONE vs SYSTEM TWO
+        the same benchmark, the same questions, the same routing code
+==============================================================================
 
-invoice
-  System One: ok  type=invoice    urgency=low      escalate=0.70  probs=1.00   1914 ms
-  System Two: ok  type=invoice    urgency=medium   escalate=0.50  probs=1.00  17448 ms
-contract-with-liability-cap
-  System One: ok  type=contract   urgency=low      escalate=0.72  probs=1.00   1594 ms
-  System Two: ok  type=contract   urgency=low      escalate=0.25  probs=1.00  17560 ms
-financial-report
-  System One: ok  type=report     urgency=low      escalate=0.68  probs=1.00   1702 ms
-  System Two: ok  type=report     urgency=high     escalate=1.00  probs=1.00  11770 ms
+  System One  kev-latest                   System Two  llama3.2:3b
 
-summary
--------
-  type correct          System One 3/3   System Two 3/3
-  probabilities sum to 1  System One 3/3   System Two 2/3
-  total latency         System One   5210 ms   System Two  46778 ms
 
-  System Two needed a retry on  3 of 3 documents
-  (a retry means the answer could not be decoded at all, not that it was wrong)
+DECISIONS
+------------------------------------------------------------------------------
+
+  document                        expected    System One            System Two
+
+  invoice                         invoice     ✓ invoice             ✓ invoice
+  contract-with-liability-cap     contract    ✓ contract            ✓ contract
+  financial-report                report      ✓ report              ✓ report
+
+  correct   System One 3/3     System Two 3/3
+
+SPEED
+------------------------------------------------------------------------------
+
+  metric                                System One    System Two
+
+  total latency                            4832 ms      79156 ms
+  mean per document                        1610 ms      26385 ms
+  median per document                      1687 ms      27520 ms
+  model load (once)                              —        220 ms
+  prefill (read the prompt)                      —      14206 ms
+  decode (produce the answer)                    —      11850 ms
+  tokens generated                               —           106
+
+  System One is 16.4x faster
+
+COST
+------------------------------------------------------------------------------
+
+  metric                                System One    System Two
+
+  input tokens                                 568          1707
+  output tokens                                473           320
+  total tokens                                1041          2027
+
+SUMMARY
+------------------------------------------------------------------------------
+
+  metric                                System One    System Two
+
+  type correct                                 3/3           3/3
+  probabilities sum to 1                       3/3           3/3
+  total latency                            4832 ms      79156 ms
+  relative speed                          baseline   0.1x slower
 ```
 
 ### What the numbers say
@@ -136,29 +167,51 @@ summary
 good enough at "is this an invoice or a contract". On this narrow task the
 type classification is not where the systems differ.
 
-**System One was 9x faster.** 5.2 s versus 46.8 s for three documents. Kev
-is a 0.8B model built for exactly this; llama3.2 is a 3B model that
-generates tokens. One writes a decision, the other writes JSON.
+**System One was 16x faster.** 4.8 s versus 79.2 s for three documents.
 
-**System Two's probabilities did not always form a distribution.** 2/3
-against 3/3. When llama3.2 reports only the option it picked —
-`{"invoice": 0.9}` — and omits the rest, the reported numbers sum to 1.0
-only by coincidence of that choice. It is not answering "how likely is each
-option"; it is answering "how likely is the one I picked", and dressing it
-up as a distribution.
+**The reason is structural, and the report shows it in the breakdown:**
 
-**System Two needed retries.** Often every document needed a second ask.
-Not because the answer was wrong, but because it could not be *decoded*:
-malformed JSON, a missing field, a missing brace. A System One model
-answers in the shape the protocol requires, every time.
+| | System One | System Two |
+| --- | --- | --- |
+| model load | — | 220 ms |
+| prefill | — | 14,206 ms |
+| **decode** | — | **11,850 ms** |
+| **tokens generated** | — | **106** |
+
+Kev makes **one forward pass**. The distribution *is* the output of that
+pass. It reports no load, no prefill and no decode, because there is
+nothing to decode — it never writes text.
+
+Ollama's llama3.2 spent 11.8 s generating **106 tokens** to write the
+answer as text, and the code then parses that text back into values. Every
+token is another forward pass. The 14.2 s prefill is reading the prompt,
+which includes the whole JSON schema.
+
+**System Two's probabilities did not always form a distribution.** When
+llama3.2 reports only the option it picked — `{"invoice": 0.9}` — and
+omits the rest, the reported numbers sum to 1.0 only by coincidence of that
+choice. It is not answering "how likely is each option"; it is answering
+"how likely is the one I picked", and dressing it up as a distribution.
+
+**System Two sometimes needed retries.** Not because the answer was wrong,
+but because it could not be *decoded*: malformed JSON, a missing field, a
+missing brace. A System One model answers in the shape the protocol
+requires, every time.
+
+**The token counts look the wrong way round at first.** System One reports
+710 output tokens and System Two 320. But System One's output tokens are
+the *serialised answer* — the values themselves, measured by the tokeniser.
+System Two's are the *text it wrote*, which is compact because JSON is
+compact. System One's higher input count is the other way: it read 568
+tokens, System Two 1707, because the whole schema has to be in a prompt.
 
 **The urgency judgments disagree, and neither is obviously better.**
 Kev called every document "low"; llama3.2 called the contract "low" but
-the report "high". Both are plausible. What differs is the *number behind
-the word*: Kev's `escalate` sat at 0.68-0.72 for all three documents,
-including the routine invoice. It was not discriminating. llama3.2's
-`escalate` ranged from 0.25 to 1.00, but that spread is a general-purpose
-model's guess at its own confidence, not a calibrated probability.
+the report "high". What differs is the *number behind the word*: Kev's
+`escalate` sat at 0.68-0.72 for all three documents, including the routine
+invoice. It was not discriminating. llama3.2's `escalate` ranged from 0.25
+to 1.00, but that spread is a general-purpose model's guess at its own
+confidence, not a calibrated probability.
 
 ---
 
@@ -261,9 +314,28 @@ directly comparable with it.
 
 | File | What it does |
 | --- | --- |
-| [`Ollama.scala`](src/main/scala/com/jamesward/zio_decisions/ollama/Ollama.scala) | A System Two model behind the `DecisionModel` interface |
+| [`Ollama.scala`](src/main/scala/com/jamesward/zio_decisions/ollama/Ollama.scala) | A System Two model behind the `DecisionModel` interface, publishing its timings |
+| [`MeasuredTypeSafe.scala`](src/main/scala/com/jamesward/zio_decisions/typesafe/MeasuredTypeSafe.scala) | A System One model that keeps the `latency_ms` the library's provider drops |
 | [`Benchmark.scala`](src/main/scala/compare/Benchmark.scala) | The documents, the questions, and the routing code — shared by both systems |
-| [`CompareMain.scala`](src/main/scala/compare/CompareMain.scala) | Runs both, prints the two columns |
+| [`Report.scala`](src/main/scala/compare/Report.scala) | The report: decisions, speed, cost, summary, conclusion |
+| [`CompareMain.scala`](src/main/scala/compare/CompareMain.scala) | Runs both, prints the report |
+
+### Where the timings come from
+
+The library's `Result` carries only the token counts, so both providers
+publish their own measurements separately:
+
+- **Kev** reports `latency_ms` beside its answers. The library's
+  `typesafe.TypeSafe` provider decodes the response into a fixed wire type
+  that has no such field, and drops it. `MeasuredTypeSafe` reads it from
+  the raw response.
+- **Ollama** reports `total_duration`, `load_duration`,
+  `prompt_eval_duration` and `eval_duration` — in nanoseconds — on its
+  native `/api/chat` endpoint. The OpenAI-compatible endpoint returns only
+  the token counts, so the adapter uses the native one.
+
+Both are the *server's* numbers, so they measure the model rather than the
+HTTP round-trip.
 
 ### The retry
 
